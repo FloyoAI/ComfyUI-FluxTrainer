@@ -3,6 +3,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import stat
 import sys
 import types
 import unittest
@@ -104,13 +105,18 @@ class NodeTests(Fixture):
             {"filename": "anima_lora.safetensors", "subfolder": "Anima/anima_lora-run", "type": "output"},
         ])
 
-    def run_train(self, comfy_root, config, *, floyo, **kwargs):
-        """Run AnimaTrain(action=train) against a fake ComfyUI at ``comfy_root``."""
+    def run_train(self, comfy_root, config, *, floyo, prepare=None, **kwargs):
+        """Run AnimaTrain(action=train) against a fake ComfyUI at ``comfy_root``.
+
+        ``prepare(run_dir)`` runs after the fake backend has written its checkpoints.
+        """
         output_dir = comfy_root / "output"
         run_dir = output_dir / "Anima" / "anima_lora-run"
         run_dir.mkdir(parents=True)
         (run_dir / "anima_lora.safetensors").write_bytes(b"final lora")
         (run_dir / "anima_lora-step00000250.safetensors").write_bytes(b"step")
+        if prepare:
+            prepare(run_dir)
         team = comfy_root / "#models" / "loras"
         loras = [str(comfy_root / "models" / "loras")]
         if floyo:
@@ -174,6 +180,65 @@ class NodeTests(Fixture):
         self.assertEqual(output["result"][0], str(run_dir / "anima_lora.safetensors"))
         self.assertIn("Permission denied", json.loads(output["ui"]["text"][0])["model_folder_error"])
         self.assertEqual(len(output["ui"]["files"]), 2)
+
+    @staticmethod
+    def owner_only(run_dir):
+        """What safetensors 0.8 does: every checkpoint is saved 0600 whatever the umask."""
+        for checkpoint in run_dir.glob("*.safetensors"):
+            checkpoint.chmod(0o600)
+
+    @staticmethod
+    def mode(path):
+        return stat.S_IMODE(path.lstat().st_mode)
+
+    def test_checkpoints_get_the_umask_permissions(self):
+        # On Floyo, ComfyUI writes as comfy (umask 002) and the dispatcher reads through group comfy.
+        for umask, expected in ((0o002, 0o664), (0o022, 0o644)):
+            with self.subTest(umask=oct(umask)), patch.object(NODES, "process_umask", return_value=umask):
+                output, run_dir, _ = self.run_train(self.root / f"comfy-{umask:o}", self.config(), floyo=True,
+                                                    prepare=self.owner_only)
+                self.assertEqual({p.name: self.mode(p) for p in run_dir.iterdir()},
+                                 {"anima_lora.safetensors": expected, "anima_lora-step00000250.safetensors": expected})
+                self.assertEqual(len(output["ui"]["files"]), 2)
+
+    def test_floyo_copy_is_readable_by_the_dispatcher(self):
+        comfy_root = self.root / "comfy"
+        with patch.object(NODES, "process_umask", return_value=0o002):
+            self.run_train(comfy_root, self.config(), floyo=True, copy_to_model_folder=True, prepare=self.owner_only)
+        copied = comfy_root / "#models" / "loras" / "anima" / "anima_lora-run" / "anima_lora.safetensors"
+        self.assertEqual(self.mode(copied), 0o664)
+
+    def test_permissions_reach_nested_files_and_never_follow_links(self):
+        outside = self.root / "outside.safetensors"
+        outside.write_bytes(b"not ours")
+        outside.chmod(0o600)
+
+        def prepare(run_dir):
+            self.owner_only(run_dir)
+            (run_dir / "sample").mkdir()
+            (run_dir / "sample" / "image.png").write_bytes(b"png")
+            (run_dir / "sample" / "image.png").chmod(0o600)
+            (run_dir / "link.bin").symlink_to(outside)
+            (run_dir / "kept.txt").write_text("already readable")
+            (run_dir / "kept.txt").chmod(0o640)
+
+        with patch.object(NODES, "process_umask", return_value=0o077):
+            _, run_dir, _ = self.run_train(self.root / "strict", self.config(), floyo=False, prepare=prepare)
+        self.assertEqual(self.mode(outside), 0o600)
+        self.assertEqual(self.mode(run_dir / "kept.txt"), 0o640, "bits are only ever added")
+        with patch.object(NODES, "process_umask", return_value=0o002):
+            _, run_dir, _ = self.run_train(self.root / "shared", self.config(), floyo=False, prepare=prepare)
+        self.assertEqual(self.mode(run_dir / "sample" / "image.png"), 0o664)
+        self.assertEqual(self.mode(outside), 0o600, "a link in the run folder is never followed")
+
+    def test_process_umask_reads_the_kernel_value(self):
+        if not Path("/proc/self/status").exists():
+            self.skipTest("needs /proc")
+        previous = NODES.os.umask(0o027)
+        try:
+            self.assertEqual(NODES.process_umask(), 0o027)
+        finally:
+            NODES.os.umask(previous)
 
     def test_copy_outside_floyo_keeps_models_folder(self):
         comfy_root = self.root / "comfy"

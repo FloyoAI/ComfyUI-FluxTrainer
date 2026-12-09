@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import uuid
 
 import folder_paths
@@ -94,6 +95,39 @@ def floyo_output_files(directory):
             "type": "output",
         })
     return files
+
+
+def process_umask():
+    """This process's umask, read without changing it (os.umask would, for every thread)."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError):
+        pass
+    return 0o022
+
+
+def apply_umask(directory):
+    """Give the run's files the permissions a normal write gets.
+
+    safetensors 0.8, which the Anima backend installs, saves every checkpoint
+    0600 whatever the umask. On Floyo, ComfyUI writes as its own user and the
+    dispatcher reads those files through their group to upload them, so 0600
+    files never reach #outputs or Models. Bits are only ever added; links are
+    never followed.
+    """
+    wanted = 0o666 & ~process_umask()
+    for folder, _, names in os.walk(directory):
+        for name in names:
+            path = os.path.join(folder, name)
+            try:
+                mode = os.lstat(path).st_mode
+                if stat.S_ISREG(mode) and (stat.S_IMODE(mode) & wanted) != wanted:
+                    os.chmod(path, stat.S_IMODE(mode) | wanted)
+            except OSError as error:
+                log.warning("[Anima] Could not set permissions on %s: %s", path, error)
 
 
 def team_lora_folder():
@@ -284,6 +318,8 @@ class AnimaTrain:
                                   workflow=(extra_pnginfo or {}).get("workflow"),
                                   check_cancel=mm.throw_exception_if_processing_interrupted,
                                   on_line=on_line, before_training=release_models)
+        # Before the copy below (which keeps the mode) and before Floyo uploads the files.
+        apply_umask(run_dir)
         path = result["model_path"]
         extra = {}
         if action == "train" and models_root is not None:
