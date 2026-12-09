@@ -2,9 +2,11 @@
 
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
+import uuid
 
 import folder_paths
 
@@ -92,6 +94,50 @@ def floyo_output_files(directory):
             "type": "output",
         })
     return files
+
+
+def team_lora_folder():
+    """Floyo's team LoRA folder, ``<ComfyUI>/#models/loras``, or None outside Floyo.
+
+    Floyo's dispatcher uploads files added there during a run to the team's
+    Models -> loras. ``folder_paths.models_dir`` is a link to Floyo's shared
+    model store: nothing written there reaches the team.
+    """
+    folder = Path(folder_paths.base_path, "#models", "loras")
+    registered = {os.path.normpath(path) for path in folder_paths.get_folder_paths("loras")}
+    if os.path.normpath(folder) in registered and folder.is_dir():
+        return folder
+    return None
+
+
+def model_folder(training_type):
+    """Folder ``copy_to_model_folder`` copies the final model into."""
+    team = team_lora_folder()
+    if team is None:
+        category = "loras" if training_type == "lora" else "diffusion_models"
+        return Path(folder_paths.models_dir) / category / "anima"
+    if training_type != "lora":
+        raise ValueError("On Floyo, copy_to_model_folder works only for LoRA training. "
+                         "A full fine-tune checkpoint is saved in the run folder under #outputs; "
+                         "turn copy_to_model_folder off.")
+    return team / "anima"
+
+
+def copy_whole(source, destination):
+    """Copy so ``destination`` appears only when complete.
+
+    Floyo uploads a file from ``#models/loras`` as soon as it appears. Stage the
+    copy beside the source, outside that folder, then rename it into place.
+    """
+    source, destination = Path(source), Path(destination)
+    staging = source.with_name(f".{destination.name}.{uuid.uuid4().hex[:8]}.partial")
+    shutil.copy2(source, staging)
+    try:
+        os.replace(staging, destination)
+    except OSError:
+        # Different filesystems: rename cannot move it, so copy directly.
+        staging.unlink(missing_ok=True)
+        shutil.copy2(source, destination)
 
 
 class AnimaModelSelect:
@@ -196,7 +242,7 @@ class AnimaTrain:
             "config": ("ANIMA_CONFIG",),
             "action": (["validate", "train"], {"default": "validate", "tooltip": "Validate checks configuration and backend dependencies without loading weights or running training."}),
             "output_dir": ("STRING", {"default": "#outputs/anima", "tooltip": "Directory under #outputs, Floyo's output folder. Example: #outputs/anima. Each invocation creates its own run folder. Absolute paths are used as given."}),
-            "copy_to_model_folder": ("BOOLEAN", {"default": False}),
+            "copy_to_model_folder": ("BOOLEAN", {"default": False, "tooltip": "Also copy the final LoRA to your Models, under loras/anima, so LoRA loaders can use it. On Floyo this works for LoRA training only."}),
         }, "hidden": {"extra_pnginfo": "EXTRA_PNGINFO", "unique_id": "UNIQUE_ID"}}
 
     RETURN_TYPES = ("STRING", "STRING", "STRING")
@@ -215,6 +261,8 @@ class AnimaTrain:
         import comfy.utils
 
         root = resolve_output_root(output_dir)
+        # Resolved before training so a copy that cannot work fails before hours of training.
+        models_root = model_folder(config["training_type"]) if copy_to_model_folder else None
         pbar = comfy.utils.ProgressBar(config["args"]["max_train_steps"], node_id=unique_id)
 
         def on_line(line):
@@ -233,12 +281,12 @@ class AnimaTrain:
                                   check_cancel=mm.throw_exception_if_processing_interrupted,
                                   on_line=on_line, before_training=release_models)
         path = result["model_path"]
-        if action == "train" and copy_to_model_folder:
-            category = "loras" if config["training_type"] == "lora" else "diffusion_models"
-            destination = Path(folder_paths.models_dir) / category / "anima" / run_dir.name
+        if action == "train" and models_root is not None:
+            destination = models_root / run_dir.name
             destination.mkdir(parents=True, exist_ok=False)
             path = str(destination / Path(path).name)
-            shutil.copy2(result["model_path"], path)
+            copy_whole(result["model_path"], path)
+            log.info("[Anima] Copied the final model to %s", path)
         report = json.dumps({**result, "model_path": path, "run_directory": str(run_dir)}, indent=2)
         ui = {"text": [report]}
         files = floyo_output_files(run_dir)

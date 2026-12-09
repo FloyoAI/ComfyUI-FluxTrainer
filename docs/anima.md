@@ -69,7 +69,12 @@ The run directory contains `manifest.json` (revision, arguments and exact argume
 
 For LoRA, the final `<output_name>.safetensors` is in ComfyUI format. Conversion replaces the native final file only after it succeeds, leaving one final LoRA with the configured name and no `-comfy` suffix. Intermediate checkpoints and saved training state retain their native formats. Full fine-tuning returns the DiT safetensors checkpoint with upstream's ComfyUI-compatible prefix. The node returns the inference model path, run directory and JSON report. Validation returns an empty model path.
 
-`copy_to_model_folder` copies the final inference file into a unique subdirectory of `models/loras/anima` or `models/diffusion_models/anima`. It does not affect validation runs.
+`copy_to_model_folder` copies the final inference file into a unique subdirectory, `anima/<run folder>/`, of a model folder. It does not affect validation runs.
+
+- On Floyo, the LoRA goes to the team's `#models/loras`, so it appears in the team's Models under `loras/anima/` and in LoRA loaders. ComfyUI's own `models` folder is Floyo's shared model store: nothing written there reaches the team. Floyo has no team folder for full fine-tune checkpoints, so `copy_to_model_folder` with `full` fails before training; the checkpoint is in the run folder under `#outputs`.
+- Elsewhere, it goes to `models/loras/anima` or `models/diffusion_models/anima`.
+
+The copy is written beside the run's checkpoints and renamed into place, so Floyo never uploads a partly written file.
 
 ## Checks without training
 
