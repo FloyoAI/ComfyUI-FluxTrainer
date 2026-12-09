@@ -67,6 +67,8 @@ Relative output directories are under ComfyUI's configured output directory. Abs
 
 The run directory contains `manifest.json` (revision, arguments and exact argument vector), `dataset.json`, an optional saved `workflow.json`, `validation.log`, `status.json`, and a result report. Training also writes `training.log`, checkpoints, and any requested samples/state.
 
+After the backend finishes, the node gives the run's files the permissions a normal write gets under ComfyUI's umask; it only adds bits and never follows links. The backend's safetensors 0.8 saves checkpoints `0600`, and on Floyo the dispatcher uploads ComfyUI's files through their group, so without this step nothing reaches `#outputs` or Models.
+
 For LoRA, the final `<output_name>.safetensors` is in ComfyUI format. Conversion replaces the native final file only after it succeeds, leaving one final LoRA with the configured name and no `-comfy` suffix. Intermediate checkpoints and saved training state retain their native formats. Full fine-tuning returns the DiT safetensors checkpoint with upstream's ComfyUI-compatible prefix. The node returns the inference model path, run directory and JSON report. Validation returns an empty model path.
 
 `copy_to_model_folder` copies the final inference file into a unique subdirectory, `anima/<run folder>/`, of a model folder. It does not affect validation runs.
