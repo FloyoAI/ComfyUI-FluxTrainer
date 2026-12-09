@@ -120,6 +120,10 @@ def model_folder(training_type):
         raise ValueError("On Floyo, copy_to_model_folder works only for LoRA training. "
                          "A full fine-tune checkpoint is saved in the run folder under #outputs; "
                          "turn copy_to_model_folder off.")
+    if not os.access(team, os.W_OK | os.X_OK):
+        raise ValueError(f"ComfyUI cannot write to the team's LoRA folder ({team}), so the LoRA "
+                         "cannot be copied to your Models. Turn copy_to_model_folder off; the LoRA "
+                         "is still saved in the run folder under #outputs.")
     return team / "anima"
 
 
@@ -281,13 +285,20 @@ class AnimaTrain:
                                   check_cancel=mm.throw_exception_if_processing_interrupted,
                                   on_line=on_line, before_training=release_models)
         path = result["model_path"]
+        extra = {}
         if action == "train" and models_root is not None:
-            destination = models_root / run_dir.name
-            destination.mkdir(parents=True, exist_ok=False)
-            path = str(destination / Path(path).name)
-            copy_whole(result["model_path"], path)
-            log.info("[Anima] Copied the final model to %s", path)
-        report = json.dumps({**result, "model_path": path, "run_directory": str(run_dir)}, indent=2)
+            try:
+                destination = models_root / run_dir.name
+                destination.mkdir(parents=True, exist_ok=False)
+                copied = destination / Path(path).name
+                copy_whole(result["model_path"], copied)
+                path = str(copied)
+                log.info("[Anima] Copied the final model to %s", path)
+            except OSError as error:
+                # Training is done: still return the run folder's checkpoints, which Floyo uploads to #outputs.
+                extra["model_folder_error"] = f"copy_to_model_folder failed: {error}"
+                log.warning("[Anima] %s", extra["model_folder_error"])
+        report = json.dumps({**result, "model_path": path, "run_directory": str(run_dir), **extra}, indent=2)
         ui = {"text": [report]}
         files = floyo_output_files(run_dir)
         if files:

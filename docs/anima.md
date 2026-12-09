@@ -74,7 +74,7 @@ For LoRA, the final `<output_name>.safetensors` is in ComfyUI format. Conversion
 - On Floyo, the LoRA goes to the team's `#models/loras`, so it appears in the team's Models under `loras/anima/` and in LoRA loaders. ComfyUI's own `models` folder is Floyo's shared model store: nothing written there reaches the team. Floyo has no team folder for full fine-tune checkpoints, so `copy_to_model_folder` with `full` fails before training; the checkpoint is in the run folder under `#outputs`.
 - Elsewhere, it goes to `models/loras/anima` or `models/diffusion_models/anima`.
 
-The copy is written beside the run's checkpoints and renamed into place, so Floyo never uploads a partly written file.
+The copy is written beside the run's checkpoints and renamed into place, so Floyo never uploads a partly written file. If ComfyUI cannot write to the team's `#models/loras`, the node fails before training and says so. If the copy fails after training, the node still returns the run's checkpoints, which go to `#outputs`, and the report's `model_folder_error` says why.
 
 ## Checks without training
 

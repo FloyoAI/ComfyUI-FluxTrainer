@@ -160,6 +160,21 @@ class NodeTests(Fixture):
         execute.assert_called_once()
         self.assertEqual(len(output["ui"]["files"]), 2)
 
+    def test_unwritable_team_folder_fails_before_training(self):
+        # The folder exists but ComfyUI's user cannot write into it (seen with a dispatcher on umask 022).
+        with patch.object(NODES.os, "access", return_value=False), \
+             self.assertRaisesRegex(ValueError, "cannot write to the team's LoRA folder"):
+            self.run_train(self.root / "comfy", self.config(), floyo=True, copy_to_model_folder=True)
+        self.execute.assert_not_called()
+
+    def test_copy_error_after_training_keeps_outputs(self):
+        comfy_root = self.root / "comfy"
+        with patch.object(NODES, "copy_whole", side_effect=PermissionError(13, "Permission denied")):
+            output, run_dir, _ = self.run_train(comfy_root, self.config(), floyo=True, copy_to_model_folder=True)
+        self.assertEqual(output["result"][0], str(run_dir / "anima_lora.safetensors"))
+        self.assertIn("Permission denied", json.loads(output["ui"]["text"][0])["model_folder_error"])
+        self.assertEqual(len(output["ui"]["files"]), 2)
+
     def test_copy_outside_floyo_keeps_models_folder(self):
         comfy_root = self.root / "comfy"
         output, _, _ = self.run_train(comfy_root, self.config(), floyo=False, copy_to_model_folder=True)
