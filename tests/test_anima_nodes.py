@@ -104,6 +104,84 @@ class NodeTests(Fixture):
             {"filename": "anima_lora.safetensors", "subfolder": "Anima/anima_lora-run", "type": "output"},
         ])
 
+    def run_train(self, comfy_root, config, *, floyo, **kwargs):
+        """Run AnimaTrain(action=train) against a fake ComfyUI at ``comfy_root``."""
+        output_dir = comfy_root / "output"
+        run_dir = output_dir / "Anima" / "anima_lora-run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "anima_lora.safetensors").write_bytes(b"final lora")
+        (run_dir / "anima_lora-step00000250.safetensors").write_bytes(b"step")
+        team = comfy_root / "#models" / "loras"
+        loras = [str(comfy_root / "models" / "loras")]
+        if floyo:
+            team.mkdir(parents=True)
+            loras.append(str(team) + "/")  # extra_model_paths.yaml spells it "#models/loras/"
+        result = {"model_path": str(run_dir / "anima_lora.safetensors"), "action": "train"}
+        mm = types.ModuleType("comfy.model_management")
+        mm.unload_all_models = Mock()
+        mm.soft_empty_cache = Mock()
+        mm.throw_exception_if_processing_interrupted = Mock()
+        utils = types.ModuleType("comfy.utils")
+        utils.ProgressBar = Mock()
+        comfy = types.ModuleType("comfy")
+        comfy.model_management, comfy.utils = mm, utils
+        with patch.dict(sys.modules, {"comfy": comfy, "comfy.model_management": mm, "comfy.utils": utils}), \
+             patch.object(FOLDER_PATHS, "get_output_directory", create=True, return_value=str(output_dir)), \
+             patch.object(FOLDER_PATHS, "base_path", str(comfy_root), create=True), \
+             patch.object(FOLDER_PATHS, "models_dir", str(comfy_root / "models"), create=True), \
+             patch.object(FOLDER_PATHS, "get_folder_paths", create=True, side_effect=lambda name: list(loras)), \
+             patch.object(NODES, "execute", return_value=(result, run_dir)) as execute:
+            self.execute = execute
+            output = NODES.AnimaTrain().run(config, action="train", output_dir="#outputs/Anima",
+                                            unique_id="test-node-6", **kwargs)
+        return output, run_dir, execute
+
+    def test_floyo_lora_copy_goes_to_team_loras(self):
+        comfy_root = self.root / "comfy"
+        output, run_dir, _ = self.run_train(comfy_root, self.config(), floyo=True, copy_to_model_folder=True)
+        copied = comfy_root / "#models" / "loras" / "anima" / "anima_lora-run" / "anima_lora.safetensors"
+        self.assertEqual(copied.read_bytes(), b"final lora")
+        self.assertEqual(output["result"][0], str(copied))
+        self.assertFalse((comfy_root / "models").exists(), "nothing may go to the shared model store")
+        self.assertEqual(sorted(p.name for p in run_dir.iterdir()),
+                         ["anima_lora-step00000250.safetensors", "anima_lora.safetensors"])
+        self.assertEqual([f["filename"] for f in output["ui"]["files"]],
+                         ["anima_lora-step00000250.safetensors", "anima_lora.safetensors"])
+
+    def test_floyo_full_finetune_copy_fails_before_training(self):
+        with self.assertRaisesRegex(ValueError, "only for LoRA"):
+            self.run_train(self.root / "comfy", self.config(training_type="full"), floyo=True,
+                           copy_to_model_folder=True)
+        self.execute.assert_not_called()
+        self.assertFalse((self.root / "comfy" / "models").exists())
+
+    def test_floyo_full_finetune_without_copy_still_runs(self):
+        output, _, execute = self.run_train(self.root / "comfy", self.config(training_type="full"), floyo=True)
+        execute.assert_called_once()
+        self.assertEqual(len(output["ui"]["files"]), 2)
+
+    def test_unwritable_team_folder_fails_before_training(self):
+        # The folder exists but ComfyUI's user cannot write into it (seen with a dispatcher on umask 022).
+        with patch.object(NODES.os, "access", return_value=False), \
+             self.assertRaisesRegex(ValueError, "cannot write to the team's LoRA folder"):
+            self.run_train(self.root / "comfy", self.config(), floyo=True, copy_to_model_folder=True)
+        self.execute.assert_not_called()
+
+    def test_copy_error_after_training_keeps_outputs(self):
+        comfy_root = self.root / "comfy"
+        with patch.object(NODES, "copy_whole", side_effect=PermissionError(13, "Permission denied")):
+            output, run_dir, _ = self.run_train(comfy_root, self.config(), floyo=True, copy_to_model_folder=True)
+        self.assertEqual(output["result"][0], str(run_dir / "anima_lora.safetensors"))
+        self.assertIn("Permission denied", json.loads(output["ui"]["text"][0])["model_folder_error"])
+        self.assertEqual(len(output["ui"]["files"]), 2)
+
+    def test_copy_outside_floyo_keeps_models_folder(self):
+        comfy_root = self.root / "comfy"
+        output, _, _ = self.run_train(comfy_root, self.config(), floyo=False, copy_to_model_folder=True)
+        copied = comfy_root / "models" / "loras" / "anima" / "anima_lora-run" / "anima_lora.safetensors"
+        self.assertEqual(copied.read_bytes(), b"final lora")
+        self.assertEqual(output["result"][0], str(copied))
+
     def test_validate_node_returns_ui_report_and_does_not_unload_models(self):
         mm = types.ModuleType("comfy.model_management")
         mm.unload_all_models = Mock(side_effect=AssertionError("validation must not unload models"))
